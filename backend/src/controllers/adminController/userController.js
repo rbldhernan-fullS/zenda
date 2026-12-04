@@ -1,5 +1,6 @@
+import { obtenerOCrearGrupoGeneral } from '../../services/grupos.js';
 // ====================================================================
-// CONTROLADOR DE USUARIOS — aquí manejamos a todos hp de la base de datos
+// CONTROLADOR DE USUARIOS — gestión de usuarios y asignaciones en la base de datos
 // ====================================================================
 // Esquema oficial MR_ZENDA:
 //   - usuarios.pk            = usuario_id
@@ -24,17 +25,38 @@
 import bcrypt from 'bcryptjs';
 import pool from '../../config/db.js';
 import verificarPasswordAdmin from '../../utils/confirmarAdmin.js';
+import {
+  cerrarAsignacionesInstructor,
+  sincronizarFichasInstructor,
+} from '../../services/asignaciones.js';
+import { obtenerDependenciasUsuario, usuarioTieneHistorial } from '../../services/integridad.js';
+
+async function protegerLiderActivo(client, id) {
+  await client.query('SELECT usuario_id FROM usuarios WHERE usuario_id = $1 FOR UPDATE', [id]);
+  const { rowCount } = await client.query(
+    "SELECT 1 FROM grupos WHERE lider_id = $1 AND estado_grupo = 'Activo' AND NOT es_general LIMIT 1",
+    [id],
+  );
+  if (rowCount) {
+    throw Object.assign(
+      new Error('El líder debe completar una cesión antes de cambiar su rol o estado.'),
+      {
+        codigo: 409,
+      },
+    );
+  }
+}
 
 // Roles permitidos (ENUM en mayúsculas, igual que la BD). Si agregan un rol
 // nuevo, tienen que agregarlo aquí también o el backend lo rechazará.
-const ROLES_VALIDOS = ['APRENDIZ', 'INSTRUCTOR', 'COORDINADOR', 'ADMINISTRADOR'];
+export const ROLES_VALIDOS = ['APRENDIZ', 'INSTRUCTOR', 'COORDINADOR', 'ADMINISTRADOR'];
 
 // ==================================================================
 // Helper 2: resolverFichas(db, numeros)
 // ==================================================================
 // Convierte un array de CÓDIGOS de ficha (ej. [2724285, 2724310]) en los
 // ficha_id reales de la tabla fichas. Si algún código no existe en la BD,
-// no damos el brazo a torcer: tiramos 400 para que nadie vincule humo.
+// se retorna error 400 para garantizar la consistencia de los datos.
 // `db` puede ser el pool o un client dentro de una transacción.
 const resolverFichas = async (db, numeros) => {
   const limpio = [...new Set((numeros || []).map((n) => String(n).trim()).filter(Boolean))];
@@ -42,7 +64,7 @@ const resolverFichas = async (db, numeros) => {
 
   const result = await db.query(
     'SELECT ficha_id, numero_ficha FROM fichas WHERE numero_ficha = ANY($1::int[])',
-    [limpio.map(Number)]
+    [limpio.map(Number)],
   );
 
   const encontrados = new Set(result.rows.map((r) => String(r.numero_ficha)));
@@ -56,28 +78,12 @@ const resolverFichas = async (db, numeros) => {
 };
 
 // ==================================================================
-// Helper 3: sincronizarFichasInstructor(client, instructorId, fichaIds)
-// ==================================================================
-// Borra los vínculos actuales del instructor en instructor_ficha y
-// reinserta la lista final de fichaIds. Simple y sin estados raros.
-// Cuidado: el código SÍNCRONO mira números, pero acá ya llegan ficha_id.
-const sincronizarFichasInstructor = async (client, instructorId, fichaIds) => {
-  await client.query('DELETE FROM instructor_ficha WHERE instructor_id = $1', [instructorId]);
-  for (const fichaId of fichaIds) {
-    await client.query(
-      'INSERT INTO instructor_ficha (instructor_id, ficha_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
-      [instructorId, fichaId]
-    );
-  }
-};
-
-// ==================================================================
 // SELECT_USUARIOS: el template que usan getUsers/getUserById
 // ==================================================================
 // Field derivados clave (por eso las subconsultas):
-//   - fichas: array de CÓDIGOS de ficha (instructor_ficha JOIN fichas).
-//     Para simplificarle la vida al frontend guardamos y devolvemos el
-//     numero_ficha (no el ficha_id interno). COALESCE => siempre array.
+//   - fichas: array de CÓDIGOS de ficha con asignación VIGENTE
+//     (instructor_ficha JOIN fichas). Las asignaciones cerradas quedan en el
+//     historial, pero no se muestran como fichas actuales.
 //   - ficha (singular): la ficha de un APRENDIZ, calculada por su grupo.
 //     Un aprendiz pasó por integrantes_grupo -> grupos -> fichas; tomamos la
 //     más reciente con estado Activo. A instructores/admins esto les da NULL.
@@ -90,6 +96,8 @@ const SELECT_USUARIOS = `
            FROM instructor_ficha inf
            JOIN fichas f ON f.ficha_id = inf.ficha_id
            WHERE inf.instructor_id = u.usuario_id
+             AND inf.fecha_fin IS NULL
+             AND inf.estado = 'Activo'
          ), ARRAY[]::int[]) AS fichas,
          (
            SELECT f.numero_ficha
@@ -99,7 +107,7 @@ const SELECT_USUARIOS = `
            WHERE ig.usuario_id = u.usuario_id
              AND ig.estado_integrante = 'Activo'
              AND g.estado_grupo = 'Activo'
-           ORDER BY ig.fecha_ingreso DESC
+           ORDER BY g.es_general DESC, ig.fecha_ingreso DESC, g.grupo_id DESC
            LIMIT 1
          ) AS ficha
   FROM usuarios u`;
@@ -116,29 +124,46 @@ export const createUser = async (req, res) => {
   const client = await pool.connect();
   try {
     const {
-      nombre, apellido, correo, tipo_documento, numero_documento,
-      rol, fichas, userPassword, password
+      nombre,
+      apellido,
+      correo,
+      tipo_documento,
+      numero_documento,
+      rol,
+      fichas,
+      userPassword,
+      password,
     } = req.body;
 
     const emailFinal = (correo || '').trim().toLowerCase();
-    if (!nombre || !apellido || !emailFinal || !numero_documento) {
-      return res.status(400).json({ message: 'Faltan datos del usuario, pon el formulario completo' });
+    if (
+      !String(nombre || '').trim() ||
+      !String(apellido || '').trim() ||
+      !String(correo || '').trim() ||
+      !/^[0-9]{6,11}$/.test(numero_documento || '')
+    ) {
+      return res
+        .status(400)
+        .json({ message: 'Indica nombre, apellido, correo y un documento de 6 a 11 dígitos.' });
     }
-
     const rolFinal = rol || 'APRENDIZ';
     if (!ROLES_VALIDOS.includes(rolFinal)) {
-      return res.status(400).json({ message: 'Ese rol no existe, pon uno de verdad' });
+      return res.status(400).json({ message: 'El rol indicado no es válido' });
     }
 
     await verificarPasswordAdmin(req.user.usuario_id, password);
 
     if (!userPassword || userPassword.length < 8) {
-      return res.status(400).json({ message: 'La contraseña del nuevo usuario debe tener mínimo 8 caracteres' });
+      return res
+        .status(400)
+        .json({ message: 'La contraseña del nuevo usuario debe tener mínimo 8 caracteres' });
     }
 
-    const existing = await pool.query('SELECT usuario_id FROM usuarios WHERE correo = $1', [emailFinal]);
+    const existing = await pool.query('SELECT usuario_id FROM usuarios WHERE correo = $1', [
+      emailFinal,
+    ]);
     if (existing.rows.length > 0) {
-      return res.status(400).json({ message: 'Ese correo ya está registrado, carajo' });
+      return res.status(400).json({ message: 'El correo electrónico ya se encuentra registrado' });
     }
 
     // Después de verificar al admin resolvemos las fichas (si el rol es instructor)
@@ -154,17 +179,38 @@ export const createUser = async (req, res) => {
          (rol, nombre, apellido, correo, contrasena, estado, fecha_creacion, fecha_actualizacion, tipo_documento, numero_documento)
        VALUES ($1, $2, $3, $4, $5, 'Activo', now(), now(), $6, $7)
        RETURNING usuario_id, nombre, apellido, correo, rol, estado, tipo_documento, numero_documento`,
-      [rolFinal, nombre, apellido, emailFinal, hashedPassword, tipo_documento || 'CC', numero_documento]
+      [
+        rolFinal,
+        nombre,
+        apellido,
+        emailFinal,
+        hashedPassword,
+        tipo_documento || 'CC',
+        numero_documento,
+      ],
     );
 
     const user = result.rows[0];
+    if (rolFinal === 'APRENDIZ') {
+      if (!/^[1-9][0-9]{0,9}$/.test(req.body.ficha || '') || Number(req.body.ficha) > 2147483647) {
+        throw Object.assign(new Error('Selecciona la ficha del aprendiz'), { codigo: 400 });
+      }
+      const [fichaId] = await resolverFichas(client, [req.body.ficha]);
+      const grupo = await obtenerOCrearGrupoGeneral(client, fichaId, req.user.usuario_id);
+      await client.query(
+        "INSERT INTO integrantes_grupo (grupo_id, usuario_id, estado_integrante, fecha_ingreso) VALUES ($1,$2,'Activo',now())",
+        [grupo, user.usuario_id],
+      );
+    }
     if (rolFinal === 'INSTRUCTOR' && fichaIds.length > 0) {
       await sincronizarFichasInstructor(client, user.usuario_id, fichaIds);
     }
 
     await client.query('COMMIT');
 
-    res.status(201).json({ message: 'Usuario creado exitosamente', user: { ...user, fichas: fichaIds } });
+    res
+      .status(201)
+      .json({ message: 'Usuario creado exitosamente', user: { ...user, fichas: fichaIds } });
   } catch (error) {
     await client.query('ROLLBACK');
     if (error.codigo) return res.status(error.codigo).json({ message: error.message });
@@ -198,7 +244,7 @@ export const getUserById = async (req, res) => {
     const { id } = req.params;
     const result = await pool.query(`${SELECT_USUARIOS} WHERE u.usuario_id = $1`, [id]);
     if (result.rows.length === 0) {
-      return res.status(404).json({ message: 'Usuario no encontrado, ese güey no existe' });
+      return res.status(404).json({ message: 'Usuario no encontrado' });
     }
     res.json(result.rows[0]);
   } catch (error) {
@@ -219,7 +265,17 @@ export const updateUser = async (req, res) => {
   const client = await pool.connect();
   try {
     const { id } = req.params;
-    const { nombre, apellido, correo, tipo_documento, numero_documento, rol, fichas, estado, password } = req.body;
+    const {
+      nombre,
+      apellido,
+      correo,
+      tipo_documento,
+      numero_documento,
+      rol,
+      fichas,
+      estado,
+      password,
+    } = req.body;
 
     await verificarPasswordAdmin(req.user.usuario_id, password);
 
@@ -232,15 +288,36 @@ export const updateUser = async (req, res) => {
 
     await client.query('BEGIN');
 
-    // El UPDATE anterior no tiene rol/password a la vista: aquí sí manejamos
-    // el cambio de rol + la sincronización de fichas dentro de la transacción.
+    if (rolFinal !== 'APRENDIZ' || (estado && estado !== 'Activo')) {
+      await protegerLiderActivo(client, id);
+    }
+    if (
+      !String(nombre || '').trim() ||
+      !String(apellido || '').trim() ||
+      !String(correo || '').trim() ||
+      !/^[0-9]{6,11}$/.test(numero_documento || '')
+    ) {
+      throw Object.assign(
+        new Error('Indica nombre, apellido, correo y un documento de 6 a 11 dígitos.'),
+        { codigo: 400 },
+      );
+    }
     const result = await client.query(
       `UPDATE usuarios
        SET nombre = $1, apellido = $2, correo = $3, tipo_documento = $4, numero_documento = $5,
            rol = $6, estado = $7, fecha_actualizacion = now()
        WHERE usuario_id = $8
        RETURNING usuario_id, nombre, apellido, correo, rol, estado, tipo_documento, numero_documento`,
-      [nombre, apellido, correo, tipo_documento, numero_documento, rolFinal, estado || 'Activo', id]
+      [
+        nombre,
+        apellido,
+        correo,
+        tipo_documento,
+        numero_documento,
+        rolFinal,
+        estado || 'Activo',
+        id,
+      ],
     );
 
     if (result.rows.length === 0) {
@@ -251,7 +328,7 @@ export const updateUser = async (req, res) => {
     if (rolFinal === 'INSTRUCTOR') {
       await sincronizarFichasInstructor(client, id, fichaIds);
     } else {
-      await client.query('DELETE FROM instructor_ficha WHERE instructor_id = $1', [id]);
+      await cerrarAsignacionesInstructor(client, id);
     }
 
     await client.query('COMMIT');
@@ -284,26 +361,32 @@ export const updateInstructorFichas = async (req, res) => {
 
     await client.query('BEGIN');
 
-    const target = await client.query('SELECT usuario_id, rol FROM usuarios WHERE usuario_id = $1', [id]);
+    const target = await client.query(
+      'SELECT usuario_id, rol FROM usuarios WHERE usuario_id = $1',
+      [id],
+    );
     if (target.rows.length === 0) {
       await client.query('ROLLBACK');
       return res.status(404).json({ message: 'Usuario no encontrado' });
     }
     if (target.rows[0].rol !== 'INSTRUCTOR') {
       await client.query('ROLLBACK');
-      return res.status(400).json({ message: 'Ese güey no es instructor, no le vincules fichas' });
+      return res.status(400).json({ message: 'El usuario indicado no es instructor' });
     }
 
     await sincronizarFichasInstructor(client, id, fichaIds);
 
     const updated = await client.query(
       'SELECT usuario_id, nombre, apellido, correo, rol FROM usuarios WHERE usuario_id = $1',
-      [id]
+      [id],
     );
 
     await client.query('COMMIT');
 
-    res.json({ message: 'Fichas vinculadas actualizadas', user: { ...updated.rows[0], fichas: fichaIds } });
+    res.json({
+      message: 'Fichas vinculadas actualizadas',
+      user: { ...updated.rows[0], fichas: fichaIds },
+    });
   } catch (error) {
     await client.query('ROLLBACK');
     if (error.codigo) return res.status(error.codigo).json({ message: error.message });
@@ -317,9 +400,7 @@ export const updateInstructorFichas = async (req, res) => {
 // ==================================================================
 // deleteUser — DELETE /api/users/:id
 // ==================================================================
-// Borra un usuario y TODOS sus dependientes a mano, porque el esquema
-// MR_ZENDA NO trae ON DELETE CASCADE (las FK son DEFERRABLE INITIALLY
-// IMMEDIATE). Si el usuario era lider de grupos, también los borra.
+// Conserva las cuentas con historial y permite borrar las que carecen de dependencias.
 export const deleteUser = async (req, res) => {
   const client = await pool.connect();
   try {
@@ -330,27 +411,30 @@ export const deleteUser = async (req, res) => {
 
     await client.query('BEGIN');
 
-    // 1) Integrantes donde el usuario es miembro
-    await client.query('DELETE FROM integrantes_grupo WHERE usuario_id = $1', [id]);
-    // 2) Si era lider de algún grupo, limpiamos ese grupo entero (y sus anuncios)
-    await client.query('DELETE FROM integrantes_grupo WHERE grupo_id IN (SELECT grupo_id FROM grupos WHERE lider_id = $1)', [id]);
-    await client.query('DELETE FROM grupos WHERE lider_id = $1', [id]);
-    // 3) Vínculos de instructor
-    await client.query('DELETE FROM instructor_ficha WHERE instructor_id = $1', [id]);
-    // 4) Referencias en el resto de tablas del esquema
-    await client.query('DELETE FROM tareas WHERE responsable_id = $1', [id]);
-    await client.query('DELETE FROM observaciones WHERE instructor_id = $1', [id]);
-    await client.query('DELETE FROM evaluaciones WHERE instructor_id = $1', [id]);
-    await client.query('DELETE FROM evidencias WHERE usuario_id = $1', [id]);
-    // 5) Por fin, el usuario
-    const result = await client.query('DELETE FROM usuarios WHERE usuario_id = $1 RETURNING usuario_id', [id]);
+    await client.query('SELECT usuario_id FROM usuarios WHERE usuario_id = $1 FOR UPDATE', [id]);
+    const dependencias = await obtenerDependenciasUsuario(client, id);
+    if (usuarioTieneHistorial(dependencias)) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        message:
+          'No se puede eliminar el usuario porque tiene historial asociado. Puedes desactivar la cuenta si ya no lidera un grupo activo.',
+        codigo: 'USUARIO_CON_HISTORIAL',
+        dependencias,
+      });
+    }
+
+    // La eliminación física queda reservada para cuentas sin dependencias.
+    const result = await client.query(
+      'DELETE FROM usuarios WHERE usuario_id = $1 RETURNING usuario_id',
+      [id],
+    );
     if (result.rows.length === 0) {
       await client.query('ROLLBACK');
       return res.status(404).json({ message: 'Usuario no encontrado' });
     }
 
     await client.query('COMMIT');
-    res.json({ message: 'Usuario eliminado, adiós pendejo' });
+    res.json({ message: 'Usuario eliminado exitosamente' });
   } catch (error) {
     await client.query('ROLLBACK');
     if (error.codigo) return res.status(error.codigo).json({ message: error.message });
@@ -379,18 +463,19 @@ export const updateUserRol = async (req, res) => {
     const admin = await verificarPasswordAdmin(req.user.usuario_id, password);
 
     if (admin.usuario_id === parseInt(id, 10) && rol !== 'ADMINISTRADOR') {
-      return res.status(400).json({ message: 'No puedes quitarte tu propio rol de admin, desconfianza' });
+      return res.status(400).json({ message: 'No puedes quitarte tu propio rol de administrador' });
     }
 
     await client.query('BEGIN');
 
+    if (rol !== 'APRENDIZ') await protegerLiderActivo(client, id);
     if (rol !== 'INSTRUCTOR') {
-      await client.query('DELETE FROM instructor_ficha WHERE instructor_id = $1', [id]);
+      await cerrarAsignacionesInstructor(client, id);
     }
 
     const result = await client.query(
       'UPDATE usuarios SET rol = $1, fecha_actualizacion = now() WHERE usuario_id = $2 RETURNING usuario_id, nombre, apellido, correo, rol',
-      [rol, id]
+      [rol, id],
     );
 
     if (result.rows.length === 0) {

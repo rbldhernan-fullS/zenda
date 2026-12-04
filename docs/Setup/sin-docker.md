@@ -15,7 +15,7 @@
 | **Tiempo estimado** | 15 a 20 minutos |
 | **Sistemas** | Windows, macOS y Linux |
 | **Alternativa** | [Instalación con Docker](con-docker.md) |
-| **Fecha** | Octubre 2026 |
+| **Fecha** | 23-oct-2026 |
 
 ---
 
@@ -23,9 +23,9 @@
 
 | Herramienta | Versión | Verificar con | Notas |
 |---|---|---|---|
-| [Node.js](https://nodejs.org/) | **LTS** (ver [RH-002](../requisitos/restricciones.md#rh-002--versión-lts-de-nodejs-fija)) | `node -v` | Usa solo versiones LTS. Se recomienda `nvm` para cambiar de versión. |
-| [pnpm](https://pnpm.io/installation) | reciente | `pnpm -v` | **Único** gestor de paquetes permitido ([RH-001](../requisitos/restricciones.md#rh-001--gestor-de-paquetes)). |
-| [PostgreSQL](https://www.postgresql.org/download/) | 14 o superior | `psql --version` | Debe incluir el cliente `psql`. |
+| [Node.js](https://nodejs.org/) | **LTS** (ver [RH-002](../Requisitos/restricciones.md#rh-002--versión-lts-de-nodejs-fija)) | `node -v` | Usa solo versiones LTS. Se recomienda `nvm` para cambiar de versión. |
+| [pnpm](https://pnpm.io/installation) | reciente | `pnpm -v` | **Único** gestor de paquetes permitido ([RH-001](../Requisitos/restricciones.md#rh-001--gestor-de-paquetes)). |
+| [PostgreSQL](https://www.postgresql.org/download/) | **16** | `psql --version` | Debe incluir el cliente `psql`. |
 | [Git](https://git-scm.com/) | cualquiera | `git --version` | |
 
 Para activar pnpm con Corepack (incluido en Node.js LTS):
@@ -51,7 +51,7 @@ Tu estructura debe verse así:
 
 ```text
 ZENDA/
-├── Database/     zenda_bd.sql · migraciones/
+├── Database/     zenda_bd.sql · migrations/
 ├── backend/
 ├── frontend/
 └── docs/
@@ -73,25 +73,30 @@ psql -U postgres -h localhost -c "CREATE DATABASE zenda;"
 psql -U postgres -h localhost -d zenda -f Database/zenda_bd.sql
 ```
 
-> ⚠️ **Este script borra y recrea todas las tablas.** No lo ejecutes sobre una base con datos que quieras conservar.
+> `zenda_bd.sql` requiere una base vacía y carga datos demo para desarrollo.
 
-### 3.3 Aplicar la migración v12 (opcional)
+### 3.3 Aplicar las migraciones
 
-Solo si ya actualizaste el backend a v12 ([esquema](../referencia-tecnica/esquema-bd.md)):
+Desde la raíz del repositorio, aplica las migraciones en orden. En una base con datos, toma y verifica un respaldo antes de ejecutarlas.
 
 ```bash
-psql -U postgres -h localhost -d zenda -f Database/migraciones/001_v12.sql
+for sql in Database/migrations/00{2,3,4,5,6,7,8}_*.sql; do
+  psql -X -U postgres -h localhost -d zenda -v ON_ERROR_STOP=1 -f "$sql" || break
+done
 ```
 
-> La migración elimina `rol_scrum` y `sub_rol_intencion`; con el backend de v11 el registro y la unión a proyectos dejan de funcionar. Haz antes una copia: `pg_dump -U postgres zenda > respaldo.sql`.
+Las migraciones 002 a 008 son idempotentes. La 004 habilita las listas de chequeo, la 005 agrega las solicitudes de cesión la 006 y 007 habilitan archivos e historial de versiones y la 008 incorpora evaluación de listas. Para subir archivos fuera del contenedor, instala los ejecutables `file` y `magick` con soporte JPEG/PNG, configura la política de `backend/config/imagemagick` y define `EVIDENCE_STORAGE_DRIVER=filesystem` y una ruta privada absoluta en `EVIDENCE_STORAGE_DIR`.
 
 ### 3.4 Comprobar
 
 ```bash
 psql -U postgres -h localhost -d zenda -c "SELECT count(*) FROM usuarios;"
+psql -U postgres -h localhost -d zenda -c "SELECT count(*) FROM grupos WHERE es_general;"
 ```
 
-Con los datos de prueba debe devolver `18`.
+Con los datos de prueba debe devolver `18` usuarios y un General por cada una
+de las 4 fichas. El detalle del esquema está en
+[esquema de base de datos](../Referencia-Tecnica/esquema-bd.md).
 
 ---
 
@@ -161,6 +166,8 @@ Fichas de prueba: `2724285`, `2724310`, `2724290` y `2724315`. El proyecto de ej
 |---|---|---|
 | `backend/` | `pnpm dev` | Servidor con recarga automática (`nodemon`). |
 | `backend/` | `pnpm start` | Servidor sin recarga (como en producción). |
+| `backend/` | `pnpm test` | 9 pruebas unitarias + 8 de integración (17). Las de integración se omiten si no hay base. |
+| `backend/` | `pnpm lint` | Analiza el código con ESLint. |
 | `frontend/` | `pnpm dev` | Servidor de desarrollo de Vite. |
 | `frontend/` | `pnpm build` | Compila a `frontend/dist`. |
 | `frontend/` | `pnpm preview` | Sirve el *build* localmente para probarlo. |
@@ -209,5 +216,10 @@ Después de instalar o de cualquier cambio grande, verifica en unos 10 minutos:
 ## Documentos relacionados
 
 - [Instalación con Docker](con-docker.md) · [Variables de entorno](variables-de-entorno.md)
-- [Esquema de base de datos](../referencia-tecnica/esquema-bd.md) · [Arquitectura](../referencia-tecnica/arquitectura.md)
-- [Restricciones](../requisitos/restricciones.md)
+- [Esquema de base de datos](../Referencia-Tecnica/esquema-bd.md) · [Arquitectura](../Referencia-Tecnica/arquitectura.md)
+- [Restricciones](../Requisitos/restricciones.md)
+
+
+## Verificación y recuperación del candidato v12
+
+El entorno de ensayo usa Node 22.23.3 y pnpm 11.24.0; Vercel usa la rama mayor 22.x. Aplica las migraciones 002–011 con el migrador del backend antes de iniciarlo. Para ensayar sin datos productivos, seguir la [guía de restauración](restauracion-postgresql.md). La publicación externa del SHA se registra en el [acta](../gestion/acta-liberacion-v12.md).
